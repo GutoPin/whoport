@@ -1,0 +1,222 @@
+// Command whoport shows which process owns each listening port and stops it
+// on request.
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattn/go-isatty"
+
+	"github.com/GutoPin/whoport/internal/scan"
+	"github.com/GutoPin/whoport/internal/tui"
+)
+
+const version = "0.1.0"
+
+const usage = `whoport shows who is listening on your ports.
+
+Usage:
+  whoport                 interactive view
+  whoport <port>          who has this port
+  whoport kill <port>     stop whoever has this port
+
+Flags:
+  --json        print machine-readable output
+  -u, --udp     include UDP sockets
+  -f, --force   with kill: end the process immediately (SIGKILL)
+  -y, --yes     with kill: do not ask for confirmation
+  -v, --version
+  -h, --help
+
+Piping the output prints a plain table instead of the interactive view.
+`
+
+type options struct {
+	json, udp, force, yes, kill bool
+	port                        uint32
+	hasPort                     bool
+}
+
+func main() {
+	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "whoport:", err)
+		os.Exit(1)
+	}
+}
+
+func parse(args []string) (options, error) {
+	var o options
+	for _, a := range args {
+		switch a {
+		case "--json":
+			o.json = true
+		case "-u", "--udp":
+			o.udp = true
+		case "-f", "--force":
+			o.force = true
+		case "-y", "--yes":
+			o.yes = true
+		case "kill":
+			o.kill = true
+		default:
+			n, err := strconv.ParseUint(strings.TrimPrefix(a, ":"), 10, 16)
+			if err != nil || n == 0 {
+				return o, fmt.Errorf("unknown argument %q (see whoport --help)", a)
+			}
+			if o.hasPort {
+				return o, errors.New("give one port at a time")
+			}
+			o.port, o.hasPort = uint32(n), true
+		}
+	}
+	if o.kill && !o.hasPort {
+		return o, errors.New("kill needs a port, for example: whoport kill 3000")
+	}
+	return o, nil
+}
+
+func run(args []string, in *os.File, out *os.File) error {
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			fmt.Fprint(out, usage)
+			return nil
+		case "-v", "--version":
+			fmt.Fprintln(out, "whoport", version)
+			return nil
+		}
+	}
+	o, err := parse(args)
+	if err != nil {
+		return err
+	}
+
+	if !o.kill && !o.json && !o.hasPort && isTerminal(out) {
+		_, err := tea.NewProgram(tui.New(o.udp), tea.WithAltScreen()).Run()
+		return err
+	}
+
+	ls, err := scan.Scan(o.udp)
+	if err != nil {
+		return err
+	}
+	if o.hasPort {
+		ls = scan.OnPort(ls, o.port)
+	}
+
+	switch {
+	case o.kill:
+		return kill(o, ls, in, out)
+	case o.json:
+		if ls == nil {
+			ls = []scan.Listener{}
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(ls)
+	case o.hasPort && len(ls) == 0:
+		return fmt.Errorf("nothing is listening on :%d", o.port)
+	}
+	return table(out, ls)
+}
+
+func kill(o options, ls []scan.Listener, in *os.File, out io.Writer) error {
+	if len(ls) == 0 {
+		return fmt.Errorf("nothing is listening on :%d", o.port)
+	}
+	if err := table(out, ls); err != nil {
+		return err
+	}
+
+	// A process can hold the port over TCP and UDP at once; stop it once.
+	var targets []scan.Listener
+	seen := map[int32]bool{}
+	for _, l := range ls {
+		if l.PID == 0 {
+			return fmt.Errorf(":%d belongs to another user, run again with sudo", o.port)
+		}
+		if !seen[l.PID] {
+			seen[l.PID] = true
+			targets = append(targets, l)
+		}
+	}
+
+	if !o.yes {
+		if !isTerminal(in) {
+			return errors.New("refusing to kill without confirmation, pass --yes")
+		}
+		verb := "Stop"
+		if o.force {
+			verb = "Force kill"
+		}
+		fmt.Fprintf(out, "%s %s? [y/N] ", verb, plural(len(targets), "process", "processes"))
+		answer, _ := bufio.NewReader(in).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
+			return errors.New("cancelled")
+		}
+	}
+
+	var failed []string
+	for _, l := range targets {
+		if err := scan.Kill(l.PID, o.force); err != nil {
+			failed = append(failed, fmt.Sprintf("pid %d: %v", l.PID, err))
+			continue
+		}
+		fmt.Fprintf(out, "stopped %s (pid %d)\n", name(l), l.PID)
+	}
+	if len(failed) > 0 {
+		return errors.New(strings.Join(failed, "; "))
+	}
+	return nil
+}
+
+func table(out io.Writer, ls []scan.Listener) error {
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "PORT\tPROTO\tADDRESS\tPID\tNAME\tUSER\tUP\tDIRECTORY\tCOMMAND")
+	now := time.Now()
+	for _, l := range ls {
+		pid := strconv.Itoa(int(l.PID))
+		if l.PID == 0 {
+			pid = "-"
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			l.Port, l.Proto, strings.Join(l.Addrs, ","), pid, name(l), dash(l.User), dash(l.Uptime(now)), dash(l.ShortDir()), dash(l.Cmd))
+	}
+	return w.Flush()
+}
+
+func name(l scan.Listener) string {
+	switch {
+	case l.PID == 0:
+		return "(needs sudo)"
+	case l.Name == "":
+		return "-"
+	}
+	return l.Name
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return strconv.Itoa(n) + " " + many
+}
+
+func isTerminal(f *os.File) bool { return isatty.IsTerminal(f.Fd()) }
