@@ -17,6 +17,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattn/go-isatty"
 
+	"github.com/GutoPin/whoport/internal/config"
 	"github.com/GutoPin/whoport/internal/scan"
 	"github.com/GutoPin/whoport/internal/tui"
 )
@@ -29,9 +30,11 @@ Usage:
   whoport                 interactive view
   whoport <port>          who has this port
   whoport kill <port>     stop whoever has this port
+  whoport config          show the config file path and the default settings
 
 Flags:
   --json        print machine-readable output
+  --config FILE use this config file
   -u, --udp     include UDP sockets
   -f, --force   with kill: end the process immediately (SIGKILL)
   -y, --yes     with kill: do not ask for confirmation
@@ -43,6 +46,8 @@ Piping the output prints a plain table instead of the interactive view.
 
 type options struct {
 	json, udp, force, yes, kill bool
+	showConfig                  bool
+	config                      string
 	port                        uint32
 	hasPort                     bool
 }
@@ -56,8 +61,17 @@ func main() {
 
 func parse(args []string) (options, error) {
 	var o options
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		switch a {
+		case "config":
+			o.showConfig = true
+		case "--config":
+			if i+1 >= len(args) {
+				return o, errors.New("--config needs a file")
+			}
+			i++
+			o.config = args[i]
 		case "--json":
 			o.json = true
 		case "-u", "--udp":
@@ -101,8 +115,22 @@ func run(args []string, in *os.File, out *os.File) error {
 		return err
 	}
 
+	path := o.config
+	if path == "" {
+		path = config.Path()
+	}
+	if o.showConfig {
+		fmt.Fprintf(out, "Config file: %s\n\nDefaults, as the file would be written:\n\n%s", path, config.Default().JSON())
+		return nil
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return err
+	}
+	o.udp = o.udp || cfg.UDP
+
 	if !o.kill && !o.json && !o.hasPort && isTerminal(out) {
-		_, err := tea.NewProgram(tui.New(o.udp), tea.WithAltScreen()).Run()
+		_, err := tea.NewProgram(tui.New(cfg, o.udp), tea.WithAltScreen()).Run()
 		return err
 	}
 

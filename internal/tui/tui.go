@@ -10,11 +10,11 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
+	"github.com/GutoPin/whoport/internal/config"
 	"github.com/GutoPin/whoport/internal/scan"
 )
-
-const refresh = 2 * time.Second
 
 type (
 	scanMsg struct {
@@ -44,6 +44,14 @@ type pending struct {
 	force bool
 }
 
+type tone int
+
+const (
+	plain tone = iota
+	good
+	bad
+)
+
 // Model is the Bubble Tea model. Scan and Kill are fields so tests can
 // replace them.
 type Model struct {
@@ -51,6 +59,8 @@ type Model struct {
 	Kill func(pid int32, force bool) error
 	Now  func() time.Time
 
+	look      look
+	refresh   time.Duration
 	udp       bool
 	all       []scan.Listener
 	rows      []scan.Listener
@@ -62,22 +72,38 @@ type Model struct {
 	sortBy    sortKey
 	confirm   *pending
 	status    string
+	statusIs  tone
 	err       error
 }
 
-func New(udp bool) Model {
-	return Model{Scan: scan.Scan, Kill: scan.Kill, Now: time.Now, udp: udp}
+// New builds the view from a config. udp turns UDP sockets on for this run
+// even when the config leaves them off.
+func New(cfg config.Config, udp bool) Model {
+	m := Model{
+		Scan:    scan.Scan,
+		Kill:    scan.Kill,
+		Now:     time.Now,
+		look:    newLook(cfg.Theme),
+		refresh: time.Duration(cfg.RefreshSeconds) * time.Second,
+		udp:     udp || cfg.UDP,
+	}
+	for i, name := range sortNames {
+		if name == cfg.Sort {
+			m.sortBy = sortKey(i)
+		}
+	}
+	return m
 }
 
-func (m Model) Init() tea.Cmd { return tea.Batch(m.rescan, tick()) }
+func (m Model) Init() tea.Cmd { return tea.Batch(m.rescan, m.tick()) }
 
 func (m Model) rescan() tea.Msg {
 	ls, err := m.Scan(m.udp)
 	return scanMsg{ls, err}
 }
 
-func tick() tea.Cmd {
-	return tea.Tick(refresh, func(time.Time) tea.Msg { return tickMsg{} })
+func (m Model) tick() tea.Cmd {
+	return tea.Tick(m.refresh, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -91,12 +117,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.apply()
 		}
 	case tickMsg:
-		return m, tea.Batch(m.rescan, tick())
+		return m, tea.Batch(m.rescan, m.tick())
 	case killMsg:
 		if msg.err != nil {
 			m.status = fmt.Sprintf("could not stop %s (pid %d): %v", label(msg.l), msg.l.PID, msg.err)
+			m.statusIs = bad
 		} else {
 			m.status = fmt.Sprintf("stopped %s (pid %d) on :%d", label(msg.l), msg.l.PID, msg.l.Port)
+			m.statusIs = good
 		}
 		return m, m.rescan
 	case tea.KeyMsg:
@@ -114,7 +142,7 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		c := *m.confirm
 		m.confirm = nil
 		if k.String() != "y" {
-			m.status = "cancelled"
+			m.status, m.statusIs = "cancelled", plain
 			return m, nil
 		}
 		kill := m.Kill
@@ -169,7 +197,7 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch {
 		case !ok:
 		case l.PID == 0:
-			m.status = "owner hidden: run whoport with sudo to stop this one"
+			m.status, m.statusIs = "owner hidden: run whoport with sudo to stop this one", bad
 		default:
 			m.confirm = &pending{l, k.String() == "X"}
 		}
@@ -226,18 +254,45 @@ func (m *Model) apply() {
 	m.move(0)
 }
 
-var (
-	bold     = lipgloss.NewStyle().Bold(true)
-	faint    = lipgloss.NewStyle().Faint(true)
-	inverse  = lipgloss.NewStyle().Reverse(true)
-	warning  = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
-	failure  = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
-	portCell = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
-)
+// look is the theme turned into colours lipgloss can draw.
+type look struct {
+	bg, surface, raised, shadow            lipgloss.TerminalColor
+	text, muted, faint                     lipgloss.TerminalColor
+	accent, success, warning, danger, dark lipgloss.TerminalColor
+	// floats is false when the terminal's own background is kept: a shadow
+	// needs a known colour underneath to read as one.
+	floats bool
+}
+
+func newLook(t config.Theme) look {
+	c := func(hex string) lipgloss.TerminalColor { return lipgloss.Color(hex) }
+	l := look{
+		bg: c(t.Background), surface: c(t.Surface), raised: c(t.Raised), shadow: c(t.Shadow),
+		text: c(t.Text), muted: c(t.Muted), faint: c(t.Faint),
+		accent: c(t.Accent), success: c(t.Success), warning: c(t.Warning), danger: c(t.Danger),
+		dark: c(t.Shadow), floats: true,
+	}
+	if t.Background == config.Terminal {
+		l.bg, l.floats = lipgloss.NoColor{}, false
+	}
+	return l
+}
+
+// paint colours one run of text. Every run carries its own background: a
+// run that left it out would show the terminal's colour through the gap.
+func paint(fg, bg lipgloss.TerminalColor, s string) string {
+	return lipgloss.NewStyle().Foreground(fg).Background(bg).Render(s)
+}
+
+func strong(fg, bg lipgloss.TerminalColor, s string) string {
+	return lipgloss.NewStyle().Foreground(fg).Background(bg).Bold(true).Render(s)
+}
 
 const (
+	margin      = 2
 	detailLines = 5
-	chromeLines = 4 // title, column header, blank line before details, footer
+	// blank, header, blank, column titles, blank, [details], blank, footer
+	chromeLines = 7
 )
 
 func (m Model) tableHeight() int {
@@ -248,27 +303,38 @@ func (m Model) tableHeight() int {
 	return h
 }
 
+func (m Model) inner() int {
+	if w := m.width - 2*margin; w > 0 {
+		return w
+	}
+	return 0
+}
+
+// fill pads a styled line to the terminal width with the page background.
+func (m Model) fill(s string) string {
+	if gap := m.width - lipgloss.Width(s); gap > 0 {
+		return s + paint(m.look.text, m.look.bg, strings.Repeat(" ", gap))
+	}
+	return s
+}
+
+// panel wraps a styled line of exactly inner() cells in the page margins.
+func (m Model) panel(s string) string {
+	side := paint(m.look.text, m.look.bg, strings.Repeat(" ", margin))
+	return m.fill(side + s)
+}
+
 func (m Model) View() string {
 	if m.width == 0 {
 		return ""
 	}
-	var b strings.Builder
-
-	title := fmt.Sprintf("whoport  %d listening", len(m.rows))
-	if len(m.rows) != len(m.all) {
-		title += fmt.Sprintf(" of %d", len(m.all))
-	}
-	title += "  sorted by " + sortNames[m.sortBy]
-	if m.filtering || m.filter != "" {
-		title += "  filter: " + m.filter
-		if m.filtering {
-			title += "_"
-		}
-	}
-	b.WriteString(bold.Render(cut(title, m.width)) + "\n")
+	lk := m.look
+	lines := make([]string, 0, m.height)
+	lines = append(lines, m.fill(""), m.header(), m.fill(""))
 
 	c := m.columns()
-	b.WriteString(faint.Render(c.row("PORT", "PROTO", "PID", "NAME", "UP", "PROJECT", "COMMAND")) + "\n")
+	titles := [7]string{"PORT", "PROTO", "PID", "NAME", "UP", "PROJECT", "COMMAND"}
+	lines = append(lines, m.panel(m.row(c, titles, [7]lipgloss.TerminalColor{lk.muted, lk.muted, lk.muted, lk.muted, lk.muted, lk.muted, lk.muted}, lk.surface, false, false)))
 
 	n := m.tableHeight()
 	start := m.cursor - n/2
@@ -281,77 +347,226 @@ func (m Model) View() string {
 	now := m.Now()
 	for i := start; i < start+n; i++ {
 		if i >= len(m.rows) {
-			b.WriteString("\n")
+			lines = append(lines, m.panel(paint(lk.text, lk.surface, strings.Repeat(" ", m.inner()))))
 			continue
 		}
 		l := m.rows[i]
-		pid, name := fmt.Sprint(l.PID), l.Name
+		cells := [7]string{fmt.Sprint(l.Port), l.Proto, fmt.Sprint(l.PID), l.Name, l.Uptime(now), cutLeft(l.ShortDir(), c.dir), l.Cmd}
+		colours := [7]lipgloss.TerminalColor{lk.accent, lk.muted, lk.muted, lk.text, lk.muted, lk.text, lk.muted}
 		if l.PID == 0 {
-			pid, name = "-", "(needs sudo)"
+			cells[2], cells[3] = "-", "needs sudo"
+			colours = [7]lipgloss.TerminalColor{lk.muted, lk.faint, lk.faint, lk.muted, lk.faint, lk.faint, lk.faint}
 		}
-		line := c.row(fmt.Sprint(l.Port), l.Proto, pid, name, l.Uptime(now), cutLeft(l.ShortDir(), c.dir), l.Cmd)
-		switch {
-		case i == m.cursor:
-			line = inverse.Render(line)
-		case l.PID == 0:
-			line = faint.Render(line)
-		default:
-			line = portCell.Render(line[:c.port]) + line[c.port:]
+		bg := lk.surface
+		if i == m.cursor {
+			bg = lk.raised
 		}
-		b.WriteString(line + "\n")
+		lines = append(lines, m.panel(m.row(c, cells, colours, bg, i == m.cursor, true)))
 	}
 
-	b.WriteString("\n" + m.details(now) + "\n")
-	b.WriteString(m.footer())
+	lines = append(lines, m.fill(""))
+	for _, d := range m.details(now) {
+		lines = append(lines, m.panel(d))
+	}
+	lines = append(lines, m.fill(""), m.footer())
+
+	if m.confirm != nil {
+		lines = m.overlay(lines, m.dialog())
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) header() string {
+	lk := m.look
+	s := paint(lk.text, lk.bg, strings.Repeat(" ", margin)) +
+		strong(lk.dark, lk.accent, " whoport ") +
+		strong(lk.text, lk.bg, fmt.Sprintf("  %d", len(m.rows))) +
+		paint(lk.text, lk.bg, " listening")
+	if len(m.rows) != len(m.all) {
+		s += paint(lk.muted, lk.bg, fmt.Sprintf(" of %d", len(m.all)))
+	}
+	s += paint(lk.muted, lk.bg, "  sorted by "+sortNames[m.sortBy])
+	if m.filter != "" && !m.filtering {
+		s += paint(lk.muted, lk.bg, "  filter ") + strong(lk.accent, lk.bg, m.filter)
+	}
+	return m.fill(ansi.Truncate(s, m.width, ""))
+}
+
+// row renders one table line of exactly inner() cells.
+func (m Model) row(c columns, cells [7]string, colours [7]lipgloss.TerminalColor, bg lipgloss.TerminalColor, selected, emphasise bool) string {
+	lk := m.look
+	bar := paint(lk.accent, bg, " ")
+	if selected {
+		bar = paint(lk.accent, bg, "▌")
+	}
+	var b strings.Builder
+	b.WriteString(bar + paint(lk.text, bg, " "))
+	used := 2
+	for i, w := range c.widths() {
+		if w == 0 || used+w > m.inner() {
+			continue
+		}
+		text := fmt.Sprintf("%-*s", w, cut(cells[i], w))
+		switch {
+		case emphasise && i == 0:
+			b.WriteString(strong(colours[i], bg, text))
+		case emphasise && i == 3 && selected:
+			b.WriteString(strong(colours[i], bg, text))
+		default:
+			b.WriteString(paint(colours[i], bg, text))
+		}
+		used += w
+		if used < m.inner() {
+			b.WriteString(paint(lk.text, bg, " "))
+			used++
+		}
+	}
+	if gap := m.inner() - used; gap > 0 {
+		b.WriteString(paint(lk.text, bg, strings.Repeat(" ", gap)))
+	}
 	return b.String()
 }
 
-func (m Model) details(now time.Time) string {
-	lines := make([]string, detailLines)
+// details describes the selected listener in exactly detailLines lines.
+func (m Model) details(now time.Time) []string {
+	lk := m.look
+	w := m.inner()
+	blank := paint(lk.text, lk.surface, strings.Repeat(" ", w))
+	out := make([]string, detailLines)
+	for i := range out {
+		out[i] = blank
+	}
+	// line lays out styled runs on the surface, padded to the panel width.
+	line := func(runs ...string) string {
+		s := ansi.Truncate(paint(lk.text, lk.surface, "  ")+strings.Join(runs, ""), w, "")
+		if gap := w - lipgloss.Width(s); gap > 0 {
+			s += paint(lk.text, lk.surface, strings.Repeat(" ", gap))
+		}
+		return s
+	}
+	field := func(name, value string) string {
+		return line(paint(lk.muted, lk.surface, fmt.Sprintf("%-11s", name)), paint(lk.text, lk.surface, cut(value, w-15)))
+	}
+
 	l, ok := m.selected()
 	switch {
 	case m.err != nil:
-		lines[0] = failure.Render(cut("scan failed: "+m.err.Error(), m.width))
+		out[0] = line(paint(lk.danger, lk.surface, "scan failed: "+m.err.Error()))
 	case !ok && m.filter != "":
-		lines[0] = faint.Render("nothing matches the filter")
+		out[0] = line(paint(lk.muted, lk.surface, "nothing matches the filter"))
 	case !ok:
-		lines[0] = faint.Render("nothing is listening")
+		out[0] = line(paint(lk.muted, lk.surface, "nothing is listening"))
 	case l.PID == 0:
-		lines[0] = bold.Render(cut(fmt.Sprintf(":%d  %s on %s", l.Port, l.Proto, strings.Join(l.Addrs, ", ")), m.width))
-		lines[1] = warning.Render(cut("Owned by another user. Run whoport with sudo to see and stop it.", m.width))
+		out[0] = line(strong(lk.accent, lk.surface, fmt.Sprintf(":%d", l.Port)), paint(lk.muted, lk.surface, "  "+l.Proto+" on "+strings.Join(l.Addrs, ", ")))
+		out[1] = line(paint(lk.warning, lk.surface, "Owned by another user. Run whoport with sudo to see and stop it."))
 	default:
 		started := "unknown"
 		if !l.Started.IsZero() {
 			started = fmt.Sprintf("%s (%s ago)", l.Started.Format("2006-01-02 15:04:05"), l.Uptime(now))
 		}
-		head := fmt.Sprintf(":%d  %s  pid %d", l.Port, label(l), l.PID)
+		who := fmt.Sprintf("  pid %d", l.PID)
 		if l.User != "" {
-			head += "  user " + l.User
+			who += "  user " + l.User
 		}
-		lines[0] = bold.Render(cut(head, m.width))
-		lines[1] = cut("listening on  "+l.Proto+" "+strings.Join(l.Addrs, ", "), m.width)
-		lines[2] = cut("process start "+started, m.width)
-		lines[3] = cut("directory     "+l.Dir, m.width)
-		lines[4] = cut("command       "+l.Cmd, m.width)
+		out[0] = line(strong(lk.accent, lk.surface, fmt.Sprintf(":%d", l.Port)), strong(lk.text, lk.surface, "  "+label(l)), paint(lk.muted, lk.surface, who))
+		out[1] = field("listening", l.Proto+" "+strings.Join(l.Addrs, ", "))
+		out[2] = field("started", started)
+		out[3] = field("directory", l.Dir)
+		out[4] = field("command", l.Cmd)
 	}
-	return strings.Join(lines, "\n")
+	return out
 }
 
 func (m Model) footer() string {
-	switch {
-	case m.confirm != nil:
-		verb := "Stop"
-		if m.confirm.force {
-			verb = "Force kill"
+	lk := m.look
+	pad := paint(lk.text, lk.bg, strings.Repeat(" ", margin))
+	keys := func(pairs ...string) string {
+		s := pad
+		for i := 0; i+1 < len(pairs); i += 2 {
+			s += strong(lk.accent, lk.bg, pairs[i]) + paint(lk.muted, lk.bg, " "+pairs[i+1]+"   ")
 		}
-		l := m.confirm.l
-		return warning.Render(cut(fmt.Sprintf("%s %s (pid %d) on :%d? y to confirm, any other key cancels", verb, label(l), l.PID, l.Port), m.width))
-	case m.filtering:
-		return faint.Render(cut("type to filter  enter keep  esc clear", m.width))
-	case m.status != "":
-		return cut(m.status, m.width)
+		return s
 	}
-	return faint.Render(cut("↑↓ move  / filter  s sort  x stop  X force kill  r refresh  q quit", m.width))
+	var s string
+	switch {
+	case m.filtering:
+		s = pad + strong(lk.accent, lk.bg, "/ ") + paint(lk.text, lk.bg, m.filter) + paint(lk.accent, lk.bg, "█") +
+			paint(lk.muted, lk.bg, "   ") + strings.TrimPrefix(keys("enter", "keep", "esc", "clear"), pad)
+	case m.status != "":
+		colour := lk.muted
+		switch m.statusIs {
+		case good:
+			colour = lk.success
+		case bad:
+			colour = lk.danger
+		}
+		s = pad + paint(colour, lk.bg, m.status)
+	default:
+		s = keys("↑↓", "move", "/", "filter", "s", "sort", "x", "stop", "X", "force kill", "r", "refresh", "q", "quit")
+	}
+	return m.fill(ansi.Truncate(s, m.width, ""))
+}
+
+// dialog is the confirmation box shown before stopping a process.
+func (m Model) dialog() []string {
+	lk := m.look
+	l := m.confirm.l
+	w := 46
+	if w > m.width-4 {
+		w = m.width - 4
+	}
+	if w < 12 {
+		return nil
+	}
+	line := func(runs ...string) string {
+		s := ansi.Truncate(paint(lk.text, lk.raised, "   ")+strings.Join(runs, ""), w, "")
+		if gap := w - lipgloss.Width(s); gap > 0 {
+			s += paint(lk.text, lk.raised, strings.Repeat(" ", gap))
+		}
+		return s
+	}
+	verb, colour := "Stop", lk.warning
+	if m.confirm.force {
+		verb, colour = "Force kill", lk.danger
+	}
+	return []string{
+		line(),
+		line(strong(colour, lk.raised, verb+" "), strong(lk.text, lk.raised, label(l)+"?")),
+		line(paint(lk.muted, lk.raised, fmt.Sprintf("pid %d on port %d", l.PID, l.Port))),
+		line(paint(lk.muted, lk.raised, cutLeft(l.ShortDir(), w-6))),
+		line(),
+		line(strong(lk.accent, lk.raised, "y"), paint(lk.muted, lk.raised, " confirm    "), strong(lk.accent, lk.raised, "any other key"), paint(lk.muted, lk.raised, " cancel")),
+		line(),
+	}
+}
+
+// overlay draws box centred over the view, with a shadow down its right and
+// bottom edges when the theme has a background to cast it on.
+func (m Model) overlay(view, box []string) []string {
+	if len(box) == 0 || len(box)+1 > len(view) {
+		return view
+	}
+	lk := m.look
+	w := lipgloss.Width(box[0])
+	x := (m.width - w) / 2
+	y := (len(view) - len(box)) / 2
+	place := func(row, at int, s string) {
+		if row < 0 || row >= len(view) {
+			return
+		}
+		base := view[row]
+		view[row] = ansi.Truncate(base, at, "") + s + ansi.TruncateLeft(base, at+lipgloss.Width(s), "")
+	}
+	for i, line := range box {
+		if lk.floats && i > 0 {
+			line += paint(lk.text, lk.shadow, "  ")
+		}
+		place(y+i, x, line)
+	}
+	if lk.floats {
+		place(y+len(box), x+2, paint(lk.text, lk.shadow, strings.Repeat(" ", w)))
+	}
+	return view
 }
 
 func label(l scan.Listener) string {
@@ -364,9 +579,14 @@ func label(l scan.Listener) string {
 // columns holds the width of each table column for the current terminal.
 type columns struct{ port, proto, pid, name, up, dir, cmd int }
 
+func (c columns) widths() [7]int {
+	return [7]int{c.port, c.proto, c.pid, c.name, c.up, c.dir, c.cmd}
+}
+
 func (m Model) columns() columns {
 	c := columns{port: 6, proto: 5, pid: 7, name: 16, up: 7}
-	rest := m.width - (c.port + c.proto + c.pid + c.name + c.up) - 6
+	// Two cells go to the selection bar, six to the gaps between columns.
+	rest := m.inner() - 2 - (c.port + c.proto + c.pid + c.name + c.up) - 6
 	if rest < 24 {
 		// Narrow terminal: the project folder matters more than the command line.
 		if rest > 0 {
@@ -377,24 +597,6 @@ func (m Model) columns() columns {
 	c.dir = rest * 2 / 5
 	c.cmd = rest - c.dir
 	return c
-}
-
-func (c columns) row(port, proto, pid, name, up, dir, cmd string) string {
-	cells := []struct {
-		w int
-		s string
-	}{{c.port, port}, {c.proto, proto}, {c.pid, pid}, {c.name, name}, {c.up, up}, {c.dir, dir}, {c.cmd, cmd}}
-	var b strings.Builder
-	for i, cell := range cells {
-		if cell.w == 0 {
-			continue
-		}
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		fmt.Fprintf(&b, "%-*s", cell.w, cut(cell.s, cell.w))
-	}
-	return b.String()
 }
 
 // cut shortens s to w cells, marking the cut with an ellipsis.

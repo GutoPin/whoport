@@ -8,6 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/GutoPin/whoport/internal/config"
 	"github.com/GutoPin/whoport/internal/scan"
 )
 
@@ -30,7 +31,7 @@ type harness struct {
 
 func start(t *testing.T, killErr error) *harness {
 	h := &harness{t: t}
-	m := New(false)
+	m := New(config.Default(), false)
 	m.Now = func() time.Time { return now }
 	m.Scan = func(bool) ([]scan.Listener, error) { return fixture(), nil }
 	m.Kill = func(pid int32, force bool) error {
@@ -82,9 +83,10 @@ func (h *harness) wantView(parts ...string) {
 
 func TestViewListsListeners(t *testing.T) {
 	h := start(t, nil)
-	h.wantView("3 listening", "3000", "node", "/srv/shop", "next dev", "5432", "postgres", "2d0h", "(needs sudo)")
+	h.wantView("whoport", "3 listening", "sorted by port", "3000", "node", "/srv/shop", "next dev", "5432", "postgres", "2d0h", "needs sudo", "▌")
 	for i, line := range strings.Split(h.view(), "\n") {
-		if w := len([]rune(stripANSI(line))); w > 120 {
+		// Every line is painted edge to edge, so the background has no holes.
+		if w := len([]rune(stripANSI(line))); w != 120 {
 			t.Errorf("line %d is %d cells wide, terminal is 120", i, w)
 		}
 	}
@@ -96,7 +98,7 @@ func TestViewListsListeners(t *testing.T) {
 func TestFilter(t *testing.T) {
 	h := start(t, nil)
 	h.keys("/post")
-	h.wantView("1 listening of 3", "filter: post_", "postgres")
+	h.wantView("1 listening of 3", "/ post█", "postgres")
 	if strings.Contains(h.view(), "next dev") {
 		t.Error("filtered-out row is still shown")
 	}
@@ -107,7 +109,7 @@ func TestFilter(t *testing.T) {
 func TestStopAsksFirst(t *testing.T) {
 	h := start(t, nil)
 	h.keys("jx")
-	h.wantView("Stop node (pid 100) on :3000?")
+	h.wantView("Stop node?", "pid 100 on port 3000", "/srv/shop", "y confirm")
 	h.keys("n")
 	if len(h.killed) != 0 {
 		t.Fatalf("killed %v without confirmation", h.killed)
@@ -124,7 +126,7 @@ func TestStopAsksFirst(t *testing.T) {
 func TestForceKill(t *testing.T) {
 	h := start(t, errors.New("operation not permitted"))
 	h.keys("jjX")
-	h.wantView("Force kill postgres (pid 200) on :5432?")
+	h.wantView("Force kill postgres?", "pid 200 on port 5432")
 	h.keys("y")
 	if len(h.killed) != 1 || h.killed[0] != 200 || !h.force[0] {
 		t.Fatalf("killed=%v force=%v, want a forced kill of pid 200", h.killed, h.force)
@@ -146,7 +148,7 @@ func TestCursorFollowsListenerAcrossRefresh(t *testing.T) {
 	h := start(t, nil)
 	h.keys("jj")
 	h.send(scanMsg{ls: append([]scan.Listener{{Port: 22, Proto: "tcp", PID: 7, Name: "sshd"}}, fixture()...)})
-	h.wantView(":5432  postgres  pid 200")
+	h.wantView(":5432  postgres  pid 200  user pg")
 
 	h.send(scanMsg{ls: fixture()[:1]})
 	h.wantView("1 listening", "Owned by another user")
@@ -163,13 +165,38 @@ func TestSortByNewest(t *testing.T) {
 
 func TestNarrowTerminal(t *testing.T) {
 	h := start(t, nil)
-	h.send(tea.WindowSizeMsg{Width: 60, Height: 12})
-	h.wantView("3000", "node", "/srv/shop")
+	h.send(tea.WindowSizeMsg{Width: 60, Height: 16})
+	h.wantView("3000", "node", "rv/shop")
 	for i, line := range strings.Split(h.view(), "\n") {
-		if w := len([]rune(stripANSI(line))); w > 60 {
+		if w := len([]rune(stripANSI(line))); w != 60 {
 			t.Errorf("line %d is %d cells wide, terminal is 60", i, w)
 		}
 	}
+}
+
+func TestConfigSetsSortAndUDP(t *testing.T) {
+	cfg := config.Default()
+	cfg.Sort, cfg.UDP, cfg.RefreshSeconds = "newest", true, 7
+	m := New(cfg, false)
+	if m.sortBy != byNewest || !m.udp || m.refresh != 7*time.Second {
+		t.Errorf("sortBy=%v udp=%v refresh=%v", m.sortBy, m.udp, m.refresh)
+	}
+}
+
+func TestDialogFloatsOverTheTable(t *testing.T) {
+	h := start(t, nil)
+	h.keys("jx")
+	lines := strings.Split(h.view(), "\n")
+	if len(lines) != 24 {
+		t.Fatalf("view is %d lines tall", len(lines))
+	}
+	for i, line := range lines {
+		if w := len([]rune(stripANSI(line))); w != 120 {
+			t.Errorf("line %d is %d cells wide with the dialog open", i, w)
+		}
+	}
+	// The rows above and below the dialog are still there.
+	h.wantView("PORT", "↑↓ move")
 }
 
 func TestCut(t *testing.T) {

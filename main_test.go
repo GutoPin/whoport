@@ -19,6 +19,14 @@ func TestParse(t *testing.T) {
 		t.Errorf("unexpected options: %+v", o)
 	}
 
+	o, err = parse([]string{"--config", "/tmp/x.json", "config"})
+	if err != nil || o.config != "/tmp/x.json" || !o.showConfig {
+		t.Errorf("unexpected options: %+v (%v)", o, err)
+	}
+	if _, err := parse([]string{"--config"}); err == nil {
+		t.Error("--config without a file was accepted")
+	}
+
 	for _, bad := range [][]string{{"kill"}, {"0"}, {"70000"}, {"3000", "3001"}, {"--nope"}, {"node"}} {
 		if _, err := parse(bad); err == nil {
 			t.Errorf("parse(%v) accepted bad input", bad)
