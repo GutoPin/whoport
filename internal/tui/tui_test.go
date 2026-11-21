@@ -1,0 +1,203 @@
+package tui
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/GutoPin/whoport/internal/scan"
+)
+
+var now = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+
+func fixture() []scan.Listener {
+	return []scan.Listener{
+		{Port: 53, Proto: "tcp", Addrs: []string{"127.0.0.53"}},
+		{Port: 3000, Proto: "tcp", Addrs: []string{"*"}, PID: 100, Name: "node", Cmd: "next dev", Dir: "/srv/shop", User: "me", Started: now.Add(-3 * time.Hour)},
+		{Port: 5432, Proto: "tcp", Addrs: []string{"127.0.0.1"}, PID: 200, Name: "postgres", Cmd: "postgres -D /data", Dir: "/data", User: "pg", Started: now.Add(-48 * time.Hour)},
+	}
+}
+
+type harness struct {
+	t      *testing.T
+	m      tea.Model
+	killed []int32
+	force  []bool
+}
+
+func start(t *testing.T, killErr error) *harness {
+	h := &harness{t: t}
+	m := New(false)
+	m.Now = func() time.Time { return now }
+	m.Scan = func(bool) ([]scan.Listener, error) { return fixture(), nil }
+	m.Kill = func(pid int32, force bool) error {
+		h.killed = append(h.killed, pid)
+		h.force = append(h.force, force)
+		return killErr
+	}
+	h.m = m
+	h.send(tea.WindowSizeMsg{Width: 120, Height: 24})
+	h.send(scanMsg{ls: fixture()})
+	return h
+}
+
+// send delivers msg and runs any command it produces, feeding the result back
+// the way the Bubble Tea runtime would.
+func (h *harness) send(msg tea.Msg) {
+	h.t.Helper()
+	var cmd tea.Cmd
+	h.m, cmd = h.m.Update(msg)
+	if cmd == nil {
+		return
+	}
+	switch out := cmd().(type) {
+	case killMsg:
+		h.m, _ = h.m.Update(out)
+	case tea.QuitMsg:
+		h.t.Fatal("unexpected quit")
+	}
+}
+
+func (h *harness) keys(s string) {
+	h.t.Helper()
+	for _, r := range s {
+		h.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+}
+
+func (h *harness) view() string { return h.m.View() }
+
+func (h *harness) wantView(parts ...string) {
+	h.t.Helper()
+	v := h.view()
+	for _, p := range parts {
+		if !strings.Contains(v, p) {
+			h.t.Errorf("view is missing %q:\n%s", p, v)
+		}
+	}
+}
+
+func TestViewListsListeners(t *testing.T) {
+	h := start(t, nil)
+	h.wantView("3 listening", "3000", "node", "/srv/shop", "next dev", "5432", "postgres", "2d0h", "(needs sudo)")
+	for i, line := range strings.Split(h.view(), "\n") {
+		if w := len([]rune(stripANSI(line))); w > 120 {
+			t.Errorf("line %d is %d cells wide, terminal is 120", i, w)
+		}
+	}
+	if got := strings.Count(h.view(), "\n") + 1; got != 24 {
+		t.Errorf("view is %d lines tall, terminal is 24", got)
+	}
+}
+
+func TestFilter(t *testing.T) {
+	h := start(t, nil)
+	h.keys("/post")
+	h.wantView("1 listening of 3", "filter: post_", "postgres")
+	if strings.Contains(h.view(), "next dev") {
+		t.Error("filtered-out row is still shown")
+	}
+	h.send(tea.KeyMsg{Type: tea.KeyEsc})
+	h.wantView("3 listening", "next dev")
+}
+
+func TestStopAsksFirst(t *testing.T) {
+	h := start(t, nil)
+	h.keys("jx")
+	h.wantView("Stop node (pid 100) on :3000?")
+	h.keys("n")
+	if len(h.killed) != 0 {
+		t.Fatalf("killed %v without confirmation", h.killed)
+	}
+	h.wantView("cancelled")
+
+	h.keys("xy")
+	if len(h.killed) != 1 || h.killed[0] != 100 || h.force[0] {
+		t.Fatalf("killed=%v force=%v, want a graceful stop of pid 100", h.killed, h.force)
+	}
+	h.wantView("stopped node (pid 100) on :3000")
+}
+
+func TestForceKill(t *testing.T) {
+	h := start(t, errors.New("operation not permitted"))
+	h.keys("jjX")
+	h.wantView("Force kill postgres (pid 200) on :5432?")
+	h.keys("y")
+	if len(h.killed) != 1 || h.killed[0] != 200 || !h.force[0] {
+		t.Fatalf("killed=%v force=%v, want a forced kill of pid 200", h.killed, h.force)
+	}
+	h.wantView("could not stop postgres (pid 200): operation not permitted")
+}
+
+func TestHiddenOwnerCannotBeStopped(t *testing.T) {
+	h := start(t, nil)
+	h.keys("x")
+	h.wantView("run whoport with sudo")
+	h.keys("y")
+	if len(h.killed) != 0 {
+		t.Fatalf("killed %v, the owner was unknown", h.killed)
+	}
+}
+
+func TestCursorFollowsListenerAcrossRefresh(t *testing.T) {
+	h := start(t, nil)
+	h.keys("jj")
+	h.send(scanMsg{ls: append([]scan.Listener{{Port: 22, Proto: "tcp", PID: 7, Name: "sshd"}}, fixture()...)})
+	h.wantView(":5432  postgres  pid 200")
+
+	h.send(scanMsg{ls: fixture()[:1]})
+	h.wantView("1 listening", "Owned by another user")
+}
+
+func TestSortByNewest(t *testing.T) {
+	h := start(t, nil)
+	h.keys("ss")
+	v := h.view()
+	if !strings.Contains(v, "sorted by newest") || strings.Index(v, "next dev") > strings.Index(v, "postgres -D") {
+		t.Errorf("newest process should come first:\n%s", v)
+	}
+}
+
+func TestNarrowTerminal(t *testing.T) {
+	h := start(t, nil)
+	h.send(tea.WindowSizeMsg{Width: 60, Height: 12})
+	h.wantView("3000", "node", "/srv/shop")
+	for i, line := range strings.Split(h.view(), "\n") {
+		if w := len([]rune(stripANSI(line))); w > 60 {
+			t.Errorf("line %d is %d cells wide, terminal is 60", i, w)
+		}
+	}
+}
+
+func TestCut(t *testing.T) {
+	if got := cut("abcdef", 4); got != "abc…" {
+		t.Errorf("cut = %q", got)
+	}
+	if got := cutLeft("/home/me/dev/shop", 9); got != "…dev/shop" {
+		t.Errorf("cutLeft = %q", got)
+	}
+	if got := cut("ñandú", 5); got != "ñandú" {
+		t.Errorf("cut changed a string that fits: %q", got)
+	}
+}
+
+func stripANSI(s string) string {
+	var b strings.Builder
+	esc := false
+	for _, r := range s {
+		switch {
+		case r == 0x1b:
+			esc = true
+		case esc:
+			if r == 'm' {
+				esc = false
+			}
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
