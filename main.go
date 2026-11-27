@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -31,6 +33,7 @@ Usage:
   whoport <port>          who has this port
   whoport kill <port>     stop whoever has this port
   whoport config          show the config file path and the default settings
+  whoport update          install the latest version from the main branch
 
 Flags:
   --json        print machine-readable output
@@ -46,7 +49,7 @@ Piping the output prints a plain table instead of the interactive view.
 
 type options struct {
 	json, udp, force, yes, kill bool
-	showConfig                  bool
+	showConfig, update          bool
 	config                      string
 	port                        uint32
 	hasPort                     bool
@@ -82,6 +85,8 @@ func parse(args []string) (options, error) {
 			o.yes = true
 		case "kill":
 			o.kill = true
+		case "update":
+			o.update = true
 		default:
 			n, err := strconv.ParseUint(strings.TrimPrefix(a, ":"), 10, 16)
 			if err != nil || n == 0 {
@@ -106,13 +111,16 @@ func run(args []string, in *os.File, out *os.File) error {
 			fmt.Fprint(out, usage)
 			return nil
 		case "-v", "--version":
-			fmt.Fprintln(out, "whoport", version)
+			fmt.Fprintln(out, "whoport", fullVersion())
 			return nil
 		}
 	}
 	o, err := parse(args)
 	if err != nil {
 		return err
+	}
+	if o.update {
+		return update(out)
 	}
 
 	path := o.config
@@ -156,6 +164,40 @@ func run(args []string, in *os.File, out *os.File) error {
 		return fmt.Errorf("nothing is listening on :%d", o.port)
 	}
 	return table(out, ls)
+}
+
+// fullVersion adds the commit, since installs come straight from the main
+// branch and the version number alone does not say which build this is.
+func fullVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return version
+	}
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" && len(s.Value) >= 7 {
+			return version + " (" + s.Value[:7] + ")"
+		}
+	}
+	// go install records the module version, which names the commit.
+	if v := info.Main.Version; v != "" && v != "(devel)" {
+		return version + " (" + v + ")"
+	}
+	return version
+}
+
+// update reinstalls from the main branch. This module is fetched from GitHub
+// itself, because the module proxy can serve a stale main for a while after a
+// push; its dependencies still come through the proxy.
+func update(out io.Writer) error {
+	fmt.Fprintln(out, "whoport", fullVersion())
+	cmd := exec.Command("go", "install", "github.com/GutoPin/whoport@main")
+	cmd.Env = append(os.Environ(), "GONOPROXY=github.com/GutoPin/whoport")
+	cmd.Stdout, cmd.Stderr = out, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("go install failed (%v); updating needs Go 1.24 or newer", err)
+	}
+	fmt.Fprintln(out, "updated to the latest main")
+	return nil
 }
 
 func kill(o options, ls []scan.Listener, in *os.File, out io.Writer) error {

@@ -23,6 +23,9 @@ func TestParse(t *testing.T) {
 	if err != nil || o.config != "/tmp/x.json" || !o.showConfig {
 		t.Errorf("unexpected options: %+v (%v)", o, err)
 	}
+	if o, err := parse([]string{"update"}); err != nil || !o.update {
+		t.Errorf("update not parsed: %+v (%v)", o, err)
+	}
 	if _, err := parse([]string{"--config"}); err == nil {
 		t.Error("--config without a file was accepted")
 	}

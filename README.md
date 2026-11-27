@@ -22,6 +22,15 @@ go install github.com/GutoPin/whoport@latest
 
 Requires Go 1.24 or newer. Built for Linux and macOS; so far it has only been run on Linux.
 
+## Update
+
+```sh
+whoport --version   # version and the commit it was built from
+whoport update      # install the latest main branch
+```
+
+`update` runs `go install github.com/GutoPin/whoport@main` for you, straight from GitHub, so it needs Go and git on your `PATH`.
+
 ## Use
 
 ```sh
