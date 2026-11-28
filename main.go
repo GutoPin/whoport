@@ -196,15 +196,16 @@ func fullVersion() string {
 }
 
 // update reinstalls from the main branch. This module is fetched from GitHub
-// itself, because the module proxy can serve a stale main for a while after a
-// push; its dependencies still come through the proxy.
+// itself and skips the checksum database: the proxy can serve a stale main for
+// a while after a push, and the database can fail to see a fresh commit and
+// cache that failure. Dependencies still go through both.
 func update(out io.Writer) error {
 	fmt.Fprintln(out, "whoport", fullVersion())
 	cmd := exec.Command("go", "install", "github.com/GutoPin/whoport@main")
-	cmd.Env = append(os.Environ(), "GONOPROXY=github.com/GutoPin/whoport")
+	cmd.Env = append(os.Environ(), "GOPRIVATE=github.com/GutoPin/whoport")
 	cmd.Stdout, cmd.Stderr = out, os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("go install failed (%v); updating needs Go 1.24 or newer", err)
+		return fmt.Errorf("go install failed (%v); updating needs Go 1.24 or newer and git", err)
 	}
 	fmt.Fprintln(out, "updated to the latest main")
 	return nil
