@@ -4,6 +4,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -58,6 +59,11 @@ type Model struct {
 	Scan func(udp bool) ([]scan.Listener, error)
 	Kill func(pid int32, force bool) error
 	Now  func() time.Time
+	// CanSudo is true when not already root, so S can reopen the view as root.
+	CanSudo bool
+	// Sudo is set when the view closed because S was pressed; the caller
+	// then runs whoport again under sudo.
+	Sudo bool
 
 	look      look
 	refresh   time.Duration
@@ -83,6 +89,7 @@ func New(cfg config.Config, udp bool) Model {
 		Scan:    scan.Scan,
 		Kill:    scan.Kill,
 		Now:     time.Now,
+		CanSudo: os.Geteuid() != 0,
 		look:    newLook(cfg.Theme),
 		refresh: time.Duration(cfg.RefreshSeconds) * time.Second,
 		udp:     udp || cfg.UDP,
@@ -192,12 +199,19 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.apply()
 	case "r":
 		return m, m.rescan
+	case "S":
+		if !m.CanSudo {
+			m.status, m.statusIs = "already running as root", plain
+			return m, nil
+		}
+		m.Sudo = true
+		return m, tea.Quit
 	case "x", "X":
 		l, ok := m.selected()
 		switch {
 		case !ok:
 		case l.PID == 0:
-			m.status, m.statusIs = "owner hidden: run whoport with sudo to stop this one", bad
+			m.status, m.statusIs = "owner hidden: press S to reopen whoport with sudo", bad
 		default:
 			m.confirm = &pending{l, k.String() == "X"}
 		}
@@ -385,6 +399,9 @@ func (m Model) header() string {
 	if len(m.rows) != len(m.all) {
 		s += paint(lk.muted, lk.bg, fmt.Sprintf(" of %d", len(m.all)))
 	}
+	if n := m.hidden(); n > 0 {
+		s += paint(lk.warning, lk.bg, fmt.Sprintf("  %d hidden", n))
+	}
 	s += paint(lk.muted, lk.bg, "  sorted by "+sortNames[m.sortBy])
 	if m.filter != "" && !m.filtering {
 		s += paint(lk.muted, lk.bg, "  filter ") + strong(lk.accent, lk.bg, m.filter)
@@ -458,7 +475,7 @@ func (m Model) details(now time.Time) []string {
 		out[0] = line(paint(lk.muted, lk.surface, "nothing is listening"))
 	case l.PID == 0:
 		out[0] = line(strong(lk.accent, lk.surface, fmt.Sprintf(":%d", l.Port)), paint(lk.muted, lk.surface, "  "+l.Proto+" on "+strings.Join(l.Addrs, ", ")))
-		out[1] = line(paint(lk.warning, lk.surface, "Owned by another user. Run whoport with sudo to see and stop it."))
+		out[1] = line(paint(lk.warning, lk.surface, "Owned by another user. Press "), strong(lk.accent, lk.surface, "S"), paint(lk.warning, lk.surface, " to reopen whoport with sudo and see who it is."))
 	default:
 		started := "unknown"
 		if !l.Started.IsZero() {
@@ -502,7 +519,11 @@ func (m Model) footer() string {
 		}
 		s = pad + paint(colour, lk.bg, m.status)
 	default:
-		s = keys("↑↓", "move", "/", "filter", "s", "sort", "x", "stop", "X", "force kill", "r", "refresh", "q", "quit")
+		pairs := []string{"↑↓", "move", "/", "filter", "s", "sort", "x", "stop", "X", "force kill", "r", "refresh"}
+		if m.CanSudo && m.hidden() > 0 {
+			pairs = append(pairs, "S", "sudo")
+		}
+		s = keys(append(pairs, "q", "quit")...)
 	}
 	return m.fill(ansi.Truncate(s, m.width, ""))
 }
@@ -567,6 +588,17 @@ func (m Model) overlay(view, box []string) []string {
 		place(y+len(box), x+2, paint(lk.text, lk.shadow, strings.Repeat(" ", w)))
 	}
 	return view
+}
+
+// hidden counts the listeners whose owner only root can see.
+func (m Model) hidden() int {
+	n := 0
+	for _, l := range m.all {
+		if l.PID == 0 {
+			n++
+		}
+	}
+	return n
 }
 
 func label(l scan.Listener) string {

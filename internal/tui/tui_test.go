@@ -33,6 +33,7 @@ func start(t *testing.T, killErr error) *harness {
 	h := &harness{t: t}
 	m := New(config.Default(), false)
 	m.Now = func() time.Time { return now }
+	m.CanSudo = true
 	m.Scan = func(bool) ([]scan.Listener, error) { return fixture(), nil }
 	m.Kill = func(pid int32, force bool) error {
 		h.killed = append(h.killed, pid)
@@ -83,7 +84,7 @@ func (h *harness) wantView(parts ...string) {
 
 func TestViewListsListeners(t *testing.T) {
 	h := start(t, nil)
-	h.wantView("whoport", "3 listening", "sorted by port", "3000", "node", "/srv/shop", "next dev", "5432", "postgres", "2d0h", "needs sudo", "▌")
+	h.wantView("whoport", "3 listening", "1 hidden", "sorted by port", "S sudo", "3000", "node", "/srv/shop", "next dev", "5432", "postgres", "2d0h", "needs sudo", "▌")
 	for i, line := range strings.Split(h.view(), "\n") {
 		// Every line is painted edge to edge, so the background has no holes.
 		if w := len([]rune(stripANSI(line))); w != 120 {
@@ -137,11 +138,27 @@ func TestForceKill(t *testing.T) {
 func TestHiddenOwnerCannotBeStopped(t *testing.T) {
 	h := start(t, nil)
 	h.keys("x")
-	h.wantView("run whoport with sudo")
+	h.wantView("press S to reopen whoport with sudo")
 	h.keys("y")
 	if len(h.killed) != 0 {
 		t.Fatalf("killed %v, the owner was unknown", h.killed)
 	}
+}
+
+func TestSudoClosesTheViewToReopenIt(t *testing.T) {
+	h := start(t, nil)
+	m, cmd := h.m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'S'}})
+	if _, quit := cmd().(tea.QuitMsg); !quit || !m.(Model).Sudo {
+		t.Fatal("S did not close the view for sudo")
+	}
+
+	root := start(t, nil)
+	root.m = func() Model { m := root.m.(Model); m.CanSudo = false; return m }()
+	if strings.Contains(root.view(), "S sudo") {
+		t.Error("offers sudo while already root")
+	}
+	root.keys("S")
+	root.wantView("already running as root")
 }
 
 func TestCursorFollowsListenerAcrossRefresh(t *testing.T) {

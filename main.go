@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -138,7 +139,10 @@ func run(args []string, in *os.File, out *os.File) error {
 	o.udp = o.udp || cfg.UDP
 
 	if !o.kill && !o.json && !o.hasPort && isTerminal(out) {
-		_, err := tea.NewProgram(tui.New(cfg, o.udp), tea.WithAltScreen()).Run()
+		final, err := tea.NewProgram(tui.New(cfg, o.udp), tea.WithAltScreen()).Run()
+		if m, ok := final.(tui.Model); ok && m.Sudo && err == nil {
+			return sudo(args, path)
+		}
 		return err
 	}
 
@@ -152,7 +156,13 @@ func run(args []string, in *os.File, out *os.File) error {
 
 	switch {
 	case o.kill:
-		return kill(o, ls, in, out)
+		err := kill(o, ls, in, out)
+		// sudo's own password prompt is the consent; whoport asks again once it can see the owner.
+		if errors.Is(err, errHidden) && os.Geteuid() != 0 && isTerminal(in) {
+			fmt.Fprintln(out, "Another user owns it; asking sudo to look.")
+			return sudo(args, path)
+		}
+		return err
 	case o.json:
 		if ls == nil {
 			ls = []scan.Listener{}
@@ -200,6 +210,35 @@ func update(out io.Writer) error {
 	return nil
 }
 
+var errHidden = errors.New("belongs to another user, run again with sudo")
+
+// sudo runs this same command again as root and exits with its status.
+func sudo(args []string, configPath string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("sudo", sudoArgs(self, args, configPath)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = cmd.Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		os.Exit(exit.ExitCode())
+	}
+	return err
+}
+
+// sudoArgs names the binary by its full path, because sudo's secure_path
+// rarely includes ~/go/bin, and passes the config file on, because sudo swaps
+// HOME for root's.
+func sudoArgs(self string, args []string, configPath string) []string {
+	out := append([]string{self}, args...)
+	if configPath != "" && !slices.Contains(args, "--config") {
+		out = append(out, "--config", configPath)
+	}
+	return out
+}
+
 func kill(o options, ls []scan.Listener, in *os.File, out io.Writer) error {
 	if len(ls) == 0 {
 		return fmt.Errorf("nothing is listening on :%d", o.port)
@@ -213,7 +252,7 @@ func kill(o options, ls []scan.Listener, in *os.File, out io.Writer) error {
 	seen := map[int32]bool{}
 	for _, l := range ls {
 		if l.PID == 0 {
-			return fmt.Errorf(":%d belongs to another user, run again with sudo", o.port)
+			return fmt.Errorf(":%d %w", o.port, errHidden)
 		}
 		if !seen[l.PID] {
 			seen[l.PID] = true

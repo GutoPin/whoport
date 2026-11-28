@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestParse(t *testing.T) {
 	o, err := parse([]string{"kill", ":3000", "-f", "--yes"})
@@ -34,5 +37,17 @@ func TestParse(t *testing.T) {
 		if _, err := parse(bad); err == nil {
 			t.Errorf("parse(%v) accepted bad input", bad)
 		}
+	}
+}
+
+func TestSudoArgs(t *testing.T) {
+	got := sudoArgs("/home/me/go/bin/whoport", []string{"kill", "5432"}, "/home/me/.config/whoport/config.json")
+	want := []string{"/home/me/go/bin/whoport", "kill", "5432", "--config", "/home/me/.config/whoport/config.json"}
+	if !slices.Equal(got, want) {
+		t.Errorf("sudoArgs = %v, want %v", got, want)
+	}
+	got = sudoArgs("/bin/whoport", []string{"--config", "/x.json"}, "/x.json")
+	if !slices.Equal(got, []string{"/bin/whoport", "--config", "/x.json"}) {
+		t.Errorf("config passed twice: %v", got)
 	}
 }

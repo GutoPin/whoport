@@ -51,6 +51,7 @@ The table refreshes every two seconds. The pane under it shows the full command 
 | `x` | Stop the process (SIGTERM), after confirming |
 | `X` | Force kill (SIGKILL), after confirming |
 | `r` | Refresh now |
+| `S` | Reopen the view with sudo, to see and stop ports other users own |
 | `esc` | Clear the filter |
 | `q` | Quit |
 
@@ -126,7 +127,7 @@ This is the same program with a light theme:
 ## Notes
 
 - "Up" is the age of the process, not of the socket. Operating systems do not record when a port was opened. For a dev server the two are almost always the same.
-- Ports owned by other users show as `needs sudo`. The kernel hides their details from you. Run `sudo whoport` to see and stop them.
+- Ports owned by other users show as `needs sudo`. The kernel hides their details from you. Press `S` in the view, or run `whoport kill <port>` from a terminal, and whoport runs itself again under sudo. It passes its full path and your config file along, so it works even when sudo's `PATH` leaves out `~/go/bin`.
 - Without a terminal and without `--yes`, `kill` refuses to run.
 
 ## Development
