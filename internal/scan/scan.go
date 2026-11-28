@@ -2,7 +2,10 @@
 package scan
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -31,6 +34,9 @@ type Listener struct {
 	User    string    `json:"user,omitempty"`
 	Dir     string    `json:"dir,omitempty"`
 	Started time.Time `json:"started,omitzero"`
+	// Container is set when the port is published by a Docker container; Name
+	// then holds the container name and Cmd its image.
+	Container string `json:"container,omitempty"`
 }
 
 // Scan returns every TCP listener, plus bound UDP sockets when udp is set,
@@ -83,6 +89,9 @@ func Scan(udp bool) ([]Listener, error) {
 		describe(l)
 		out = append(out, *l)
 	}
+	if mayBeDocker(out) {
+		tagContainers(out, published(dockerPS()))
+	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if a.Port != b.Port {
@@ -113,6 +122,23 @@ func describe(l *Listener) {
 	if ms, err := p.CreateTime(); err == nil {
 		l.Started = time.UnixMilli(ms)
 	}
+}
+
+// Stop ends whoever holds the port: the container through Docker, since
+// killing its proxy would only cut the port, or else the process.
+func Stop(l Listener, force bool) error {
+	if l.Container != "" {
+		verb := "stop"
+		if force {
+			verb = "kill"
+		}
+		out, err := exec.Command("docker", verb, l.Container).CombinedOutput()
+		if err != nil && len(out) > 0 {
+			return fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		}
+		return err
+	}
+	return Kill(l.PID, force)
 }
 
 // Kill asks the process to exit, or ends it immediately when force is set.
@@ -210,4 +236,114 @@ func contains(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+// Docker publishes ports through docker-proxy, which runs as root, so without
+// sudo those ports have no visible owner. `docker ps` still names them.
+func mayBeDocker(ls []Listener) bool {
+	for _, l := range ls {
+		if l.PID == 0 || strings.Contains(l.Name, "docker") {
+			return true
+		}
+	}
+	return false
+}
+
+func dockerPS() string {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}").Output()
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+type hostPort struct {
+	proto string
+	port  uint32
+}
+
+type container struct{ name, image string }
+
+// published reads `docker ps` lines of name, image and ports, where ports
+// look like "0.0.0.0:8000-8001->8000-8001/tcp, [::]:5432->5432/tcp, 33060/tcp".
+// Ports without "->" are exposed inside Docker only and are skipped.
+func published(ps string) map[hostPort]container {
+	out := map[hostPort]container{}
+	for _, line := range strings.Split(ps, "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) != 3 {
+			continue
+		}
+		for _, p := range strings.Split(f[2], ", ") {
+			host, _, ok := strings.Cut(p, "->")
+			slash := strings.LastIndex(p, "/")
+			if !ok || slash < 0 {
+				continue
+			}
+			proto := p[slash+1:]
+			ports := host[strings.LastIndex(host, ":")+1:]
+			lo, hi, isRange := strings.Cut(ports, "-")
+			if !isRange {
+				hi = lo
+			}
+			a, errA := strconv.ParseUint(lo, 10, 16)
+			b, errB := strconv.ParseUint(hi, 10, 16)
+			if errA != nil || errB != nil {
+				continue
+			}
+			for n := a; n <= b; n++ {
+				out[hostPort{proto, uint32(n)}] = container{f[0], f[1]}
+			}
+		}
+	}
+	return out
+}
+
+func tagContainers(ls []Listener, byPort map[hostPort]container) {
+	for i := range ls {
+		l := &ls[i]
+		c, ok := byPort[hostPort{l.Proto, l.Port}]
+		if ok && (l.PID == 0 || strings.Contains(l.Name, "docker")) {
+			l.Container, l.Name, l.Cmd, l.Dir = c.name, c.name, c.image, ""
+		}
+	}
+}
+
+// services names what usually listens on a port, for owners we cannot see.
+var services = map[uint32]string{
+	22: "ssh", 25: "smtp", 53: "dns", 80: "http", 111: "rpcbind", 443: "https",
+	631: "cups", 1883: "mqtt", 2375: "docker", 3306: "mysql", 3389: "rdp",
+	5353: "mdns", 5432: "postgres", 5672: "rabbitmq", 6379: "redis",
+	9200: "elasticsearch", 11211: "memcached", 27017: "mongodb",
+}
+
+// Service is what usually listens on this port, or "" when nothing is typical.
+func (l Listener) Service() string { return services[l.Port] }
+
+// URL is where a browser reaches this port from this machine.
+func (l Listener) URL() string {
+	host := "localhost"
+	if len(l.Addrs) > 0 && !contains(l.Addrs, "*") && !contains(l.Addrs, "127.0.0.1") && !contains(l.Addrs, "::1") {
+		host = l.Addrs[0]
+		// A loopback address answers from this machine whatever the network.
+		for _, a := range l.Addrs {
+			if strings.HasPrefix(a, "127.") {
+				host = a
+				break
+			}
+		}
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+	}
+	scheme := "http"
+	if l.Port == 443 || l.Port == 8443 {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s:%d", scheme, host, l.Port)
 }

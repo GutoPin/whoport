@@ -5,6 +5,8 @@ package tui
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -25,6 +27,10 @@ type (
 	tickMsg struct{}
 	killMsg struct {
 		l   scan.Listener
+		err error
+	}
+	openMsg struct {
+		url string
 		err error
 	}
 )
@@ -53,11 +59,12 @@ const (
 	bad
 )
 
-// Model is the Bubble Tea model. Scan and Kill are fields so tests can
+// Model is the Bubble Tea model. Scan, Kill and Open are fields so tests can
 // replace them.
 type Model struct {
 	Scan func(udp bool) ([]scan.Listener, error)
-	Kill func(pid int32, force bool) error
+	Kill func(l scan.Listener, force bool) error
+	Open func(url string) error
 	Now  func() time.Time
 	// CanSudo is true when not already root, so S can reopen the view as root.
 	CanSudo bool
@@ -87,7 +94,8 @@ type Model struct {
 func New(cfg config.Config, udp bool) Model {
 	m := Model{
 		Scan:    scan.Scan,
-		Kill:    scan.Kill,
+		Kill:    scan.Stop,
+		Open:    openURL,
 		Now:     time.Now,
 		CanSudo: os.Geteuid() != 0,
 		look:    newLook(cfg.Theme),
@@ -127,13 +135,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.rescan, m.tick())
 	case killMsg:
 		if msg.err != nil {
-			m.status = fmt.Sprintf("could not stop %s (pid %d): %v", label(msg.l), msg.l.PID, msg.err)
+			m.status = fmt.Sprintf("could not stop %s: %v", owner(msg.l), msg.err)
 			m.statusIs = bad
 		} else {
-			m.status = fmt.Sprintf("stopped %s (pid %d) on :%d", label(msg.l), msg.l.PID, msg.l.Port)
+			m.status = fmt.Sprintf("stopped %s on :%d", owner(msg.l), msg.l.Port)
 			m.statusIs = good
 		}
 		return m, m.rescan
+	case openMsg:
+		if msg.err != nil {
+			m.status, m.statusIs = "could not open a browser: "+msg.err.Error(), bad
+		} else {
+			m.status, m.statusIs = "opened "+msg.url, good
+		}
 	case tea.KeyMsg:
 		return m.key(msg)
 	}
@@ -153,7 +167,7 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		kill := m.Kill
-		return m, func() tea.Msg { return killMsg{c.l, kill(c.l.PID, c.force)} }
+		return m, func() tea.Msg { return killMsg{c.l, kill(c.l, c.force)} }
 	}
 
 	if m.filtering {
@@ -210,10 +224,20 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		l, ok := m.selected()
 		switch {
 		case !ok:
-		case l.PID == 0:
+		case hidden(l):
 			m.status, m.statusIs = "owner hidden: press S to reopen whoport with sudo", bad
 		default:
 			m.confirm = &pending{l, k.String() == "X"}
+		}
+	case "o":
+		l, ok := m.selected()
+		switch {
+		case !ok:
+		case l.Proto != "tcp":
+			m.status, m.statusIs = "only TCP ports open in a browser", bad
+		default:
+			url, open := l.URL(), m.Open
+			return m, func() tea.Msg { return openMsg{url, open(url)} }
 		}
 	}
 	return m, nil
@@ -367,8 +391,15 @@ func (m Model) View() string {
 		l := m.rows[i]
 		cells := [7]string{fmt.Sprint(l.Port), l.Proto, fmt.Sprint(l.PID), l.Name, l.Uptime(now), cutLeft(l.ShortDir(), c.dir), l.Cmd}
 		colours := [7]lipgloss.TerminalColor{lk.accent, lk.muted, lk.muted, lk.text, lk.muted, lk.text, lk.muted}
-		if l.PID == 0 {
+		switch {
+		case l.Container != "":
+			cells[2], cells[5] = "-", "docker"
+			colours[5] = lk.muted
+		case hidden(l):
 			cells[2], cells[3] = "-", "needs sudo"
+			if s := l.Service(); s != "" {
+				cells[6] = "probably " + s
+			}
 			colours = [7]lipgloss.TerminalColor{lk.muted, lk.faint, lk.faint, lk.muted, lk.faint, lk.faint, lk.faint}
 		}
 		bg := lk.surface
@@ -473,9 +504,17 @@ func (m Model) details(now time.Time) []string {
 		out[0] = line(paint(lk.muted, lk.surface, "nothing matches the filter"))
 	case !ok:
 		out[0] = line(paint(lk.muted, lk.surface, "nothing is listening"))
-	case l.PID == 0:
+	case l.Container != "":
+		out[0] = line(strong(lk.accent, lk.surface, fmt.Sprintf(":%d", l.Port)), strong(lk.text, lk.surface, "  "+l.Container), paint(lk.muted, lk.surface, "  docker container"))
+		out[1] = field("listening", l.Proto+" "+strings.Join(l.Addrs, ", "))
+		out[2] = field("image", l.Cmd)
+		out[3] = field("stop", "x runs docker stop, X runs docker kill")
+	case hidden(l):
 		out[0] = line(strong(lk.accent, lk.surface, fmt.Sprintf(":%d", l.Port)), paint(lk.muted, lk.surface, "  "+l.Proto+" on "+strings.Join(l.Addrs, ", ")))
 		out[1] = line(paint(lk.warning, lk.surface, "Owned by another user. Press "), strong(lk.accent, lk.surface, "S"), paint(lk.warning, lk.surface, " to reopen whoport with sudo and see who it is."))
+		if s := l.Service(); s != "" {
+			out[2] = line(paint(lk.muted, lk.surface, fmt.Sprintf("Port %d is usually %s.", l.Port, s)))
+		}
 	default:
 		started := "unknown"
 		if !l.Started.IsZero() {
@@ -519,7 +558,7 @@ func (m Model) footer() string {
 		}
 		s = pad + paint(colour, lk.bg, m.status)
 	default:
-		pairs := []string{"↑↓", "move", "/", "filter", "s", "sort", "x", "stop", "X", "force kill", "r", "refresh"}
+		pairs := []string{"↑↓", "move", "/", "filter", "s", "sort", "x", "stop", "X", "force kill", "o", "open", "r", "refresh"}
 		if m.CanSudo && m.hidden() > 0 {
 			pairs = append(pairs, "S", "sudo")
 		}
@@ -553,7 +592,7 @@ func (m Model) dialog() []string {
 	return []string{
 		line(),
 		line(strong(colour, lk.raised, verb+" "), strong(lk.text, lk.raised, label(l)+"?")),
-		line(paint(lk.muted, lk.raised, fmt.Sprintf("pid %d on port %d", l.PID, l.Port))),
+		line(paint(lk.muted, lk.raised, where(l))),
 		line(paint(lk.muted, lk.raised, cutLeft(l.ShortDir(), w-6))),
 		line(),
 		line(strong(lk.accent, lk.raised, "y"), paint(lk.muted, lk.raised, " confirm    "), strong(lk.accent, lk.raised, "any other key"), paint(lk.muted, lk.raised, " cancel")),
@@ -594,11 +633,44 @@ func (m Model) overlay(view, box []string) []string {
 func (m Model) hidden() int {
 	n := 0
 	for _, l := range m.all {
-		if l.PID == 0 {
+		if hidden(l) {
 			n++
 		}
 	}
 	return n
+}
+
+// hidden reports a listener whose owner only root can see.
+func hidden(l scan.Listener) bool { return l.PID == 0 && l.Container == "" }
+
+// owner names who holds the port, for status lines.
+func owner(l scan.Listener) string {
+	if l.Container != "" {
+		return "container " + l.Container
+	}
+	return fmt.Sprintf("%s (pid %d)", label(l), l.PID)
+}
+
+// openURL hands url to the desktop's browser. Under WSL that is Windows'.
+func openURL(url string) error {
+	var cmd *exec.Cmd
+	switch {
+	case runtime.GOOS == "darwin":
+		cmd = exec.Command("open", url)
+	case os.Getenv("WSL_DISTRO_NAME") != "":
+		cmd = exec.Command("explorer.exe", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
+	}
+	// Not waited on: explorer.exe exits with 1 even when it opened the page.
+	return cmd.Start()
+}
+
+func where(l scan.Listener) string {
+	if l.Container != "" {
+		return fmt.Sprintf("docker container on port %d", l.Port)
+	}
+	return fmt.Sprintf("pid %d on port %d", l.PID, l.Port)
 }
 
 func label(l scan.Listener) string {

@@ -50,6 +50,7 @@ The table refreshes every two seconds. The pane under it shows the full command 
 | `s` | Change sort order: port, name, newest |
 | `x` | Stop the process (SIGTERM), after confirming |
 | `X` | Force kill (SIGKILL), after confirming |
+| `o` | Open `http://localhost:<port>` in your browser |
 | `r` | Refresh now |
 | `S` | Reopen the view with sudo, to see and stop ports other users own |
 | `esc` | Clear the filter |
@@ -128,6 +129,9 @@ This is the same program with a light theme:
 
 - "Up" is the age of the process, not of the socket. Operating systems do not record when a port was opened. For a dev server the two are almost always the same.
 - Ports owned by other users show as `needs sudo`. The kernel hides their details from you. Press `S` in the view, or run `whoport kill <port>` from a terminal, and whoport runs itself again under sudo. It passes its full path and your config file along, so it works even when sudo's `PATH` leaves out `~/go/bin`.
+- Ports published by Docker show the container name and image, read from `docker ps`, so you see them without sudo. `x` on one runs `docker stop` and `X` runs `docker kill`, because killing Docker's proxy process would only cut the port and leave the container running.
+- A hidden port with a well-known number shows what usually runs there, such as `probably postgres` on 5432. It is a guess from the number and does not check the process.
+- `o` uses `open` on macOS, `xdg-open` on Linux and the Windows browser under WSL.
 - Without a terminal and without `--yes`, `kill` refuses to run.
 
 ## Development

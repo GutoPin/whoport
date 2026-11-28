@@ -23,10 +23,12 @@ func fixture() []scan.Listener {
 }
 
 type harness struct {
-	t      *testing.T
-	m      tea.Model
-	killed []int32
-	force  []bool
+	t          *testing.T
+	m          tea.Model
+	killed     []int32
+	containers []string
+	force      []bool
+	opened     []string
 }
 
 func start(t *testing.T, killErr error) *harness {
@@ -35,10 +37,18 @@ func start(t *testing.T, killErr error) *harness {
 	m.Now = func() time.Time { return now }
 	m.CanSudo = true
 	m.Scan = func(bool) ([]scan.Listener, error) { return fixture(), nil }
-	m.Kill = func(pid int32, force bool) error {
-		h.killed = append(h.killed, pid)
+	m.Kill = func(l scan.Listener, force bool) error {
+		if l.Container != "" {
+			h.containers = append(h.containers, l.Container)
+		} else {
+			h.killed = append(h.killed, l.PID)
+		}
 		h.force = append(h.force, force)
 		return killErr
+	}
+	m.Open = func(url string) error {
+		h.opened = append(h.opened, url)
+		return nil
 	}
 	h.m = m
 	h.send(tea.WindowSizeMsg{Width: 120, Height: 24})
@@ -56,7 +66,7 @@ func (h *harness) send(msg tea.Msg) {
 		return
 	}
 	switch out := cmd().(type) {
-	case killMsg:
+	case killMsg, openMsg:
 		h.m, _ = h.m.Update(out)
 	case tea.QuitMsg:
 		h.t.Fatal("unexpected quit")
@@ -244,4 +254,34 @@ func stripANSI(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func TestDockerAndGuessedOwners(t *testing.T) {
+	h := start(t, nil)
+	h.send(scanMsg{ls: []scan.Listener{
+		{Port: 3306, Proto: "tcp", Addrs: []string{"127.0.0.1"}},
+		{Port: 5432, Proto: "tcp", Addrs: []string{"*"}, Container: "shop-db", Name: "shop-db", Cmd: "postgres:17"},
+	}})
+	h.wantView("1 hidden", "probably mysql", "Port 3306 is usually mysql.")
+
+	h.keys("j")
+	h.wantView("shop-db", "docker", "postgres:17", "docker container", "x runs docker stop")
+	h.keys("xy")
+	if len(h.containers) != 1 || h.containers[0] != "shop-db" || len(h.killed) != 0 {
+		t.Fatalf("containers=%v killed=%v, want docker to stop shop-db", h.containers, h.killed)
+	}
+	h.wantView("stopped container shop-db on :5432")
+}
+
+func TestOpenInBrowser(t *testing.T) {
+	h := start(t, nil)
+	h.keys("jo")
+	if len(h.opened) != 1 || h.opened[0] != "http://localhost:3000" {
+		t.Fatalf("opened %v, want http://localhost:3000", h.opened)
+	}
+	h.wantView("opened http://localhost:3000")
+
+	h.send(scanMsg{ls: []scan.Listener{{Port: 53, Proto: "udp", PID: 9, Name: "dnsmasq"}}})
+	h.keys("o")
+	h.wantView("only TCP ports open in a browser")
 }

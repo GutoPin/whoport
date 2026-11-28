@@ -249,13 +249,13 @@ func kill(o options, ls []scan.Listener, in *os.File, out io.Writer) error {
 
 	// A process can hold the port over TCP and UDP at once; stop it once.
 	var targets []scan.Listener
-	seen := map[int32]bool{}
+	seen := map[string]bool{}
 	for _, l := range ls {
-		if l.PID == 0 {
+		if l.PID == 0 && l.Container == "" {
 			return fmt.Errorf(":%d %w", o.port, errHidden)
 		}
-		if !seen[l.PID] {
-			seen[l.PID] = true
+		if id := fmt.Sprint(l.PID, l.Container); !seen[id] {
+			seen[id] = true
 			targets = append(targets, l)
 		}
 	}
@@ -277,11 +277,15 @@ func kill(o options, ls []scan.Listener, in *os.File, out io.Writer) error {
 
 	var failed []string
 	for _, l := range targets {
-		if err := scan.Kill(l.PID, o.force); err != nil {
-			failed = append(failed, fmt.Sprintf("pid %d: %v", l.PID, err))
+		who := fmt.Sprintf("%s (pid %d)", name(l), l.PID)
+		if l.Container != "" {
+			who = "container " + l.Container
+		}
+		if err := scan.Stop(l, o.force); err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", who, err))
 			continue
 		}
-		fmt.Fprintf(out, "stopped %s (pid %d)\n", name(l), l.PID)
+		fmt.Fprintf(out, "stopped %s\n", who)
 	}
 	if len(failed) > 0 {
 		return errors.New(strings.Join(failed, "; "))
@@ -298,15 +302,19 @@ func table(out io.Writer, ls []scan.Listener) error {
 		if l.PID == 0 {
 			pid = "-"
 		}
+		cmd := l.Cmd
+		if l.PID == 0 && l.Container == "" && l.Service() != "" {
+			cmd = "probably " + l.Service()
+		}
 		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			l.Port, l.Proto, strings.Join(l.Addrs, ","), pid, name(l), dash(l.User), dash(l.Uptime(now)), dash(l.ShortDir()), dash(l.Cmd))
+			l.Port, l.Proto, strings.Join(l.Addrs, ","), pid, name(l), dash(l.User), dash(l.Uptime(now)), dash(l.ShortDir()), dash(cmd))
 	}
 	return w.Flush()
 }
 
 func name(l scan.Listener) string {
 	switch {
-	case l.PID == 0:
+	case l.PID == 0 && l.Container == "":
 		return "(needs sudo)"
 	case l.Name == "":
 		return "-"

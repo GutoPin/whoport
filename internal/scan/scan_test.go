@@ -130,3 +130,61 @@ func TestShortDir(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishedPorts(t *testing.T) {
+	ps := "shop-db\tpostgres:17\t0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp\n" +
+		"web\tnginx\t127.0.0.1:8000-8001->80-81/tcp, 33060/tcp\n" +
+		"dns\tcoredns\t0.0.0.0:53->53/udp\n" +
+		"garbage line\n"
+	got := published(ps)
+	want := map[hostPort]container{
+		{"tcp", 5432}: {"shop-db", "postgres:17"},
+		{"tcp", 8000}: {"web", "nginx"},
+		{"tcp", 8001}: {"web", "nginx"},
+		{"udp", 53}:   {"dns", "coredns"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("published = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("published[%v] = %v, want %v", k, got[k], v)
+		}
+	}
+
+	ls := []Listener{
+		{Port: 5432, Proto: "tcp"},
+		{Port: 8000, Proto: "tcp", PID: 7, Name: "node", Dir: "/srv"},
+		{Port: 53, Proto: "tcp"},
+	}
+	tagContainers(ls, got)
+	if ls[0].Container != "shop-db" || ls[0].Name != "shop-db" || ls[0].Cmd != "postgres:17" {
+		t.Errorf("hidden docker port not tagged: %+v", ls[0])
+	}
+	if ls[1].Container != "" || ls[1].Name != "node" {
+		t.Errorf("a visible non-docker owner was replaced: %+v", ls[1])
+	}
+	if ls[2].Container != "" {
+		t.Errorf("tcp 53 tagged from a udp publish: %+v", ls[2])
+	}
+}
+
+func TestServiceAndURL(t *testing.T) {
+	if s := (Listener{Port: 5432}).Service(); s != "postgres" {
+		t.Errorf("service = %q", s)
+	}
+	for _, c := range []struct {
+		l    Listener
+		want string
+	}{
+		{Listener{Port: 3000, Addrs: []string{"*"}}, "http://localhost:3000"},
+		{Listener{Port: 8443, Addrs: []string{"127.0.0.1"}}, "https://localhost:8443"},
+		{Listener{Port: 80, Addrs: []string{"10.0.0.5"}}, "http://10.0.0.5:80"},
+		{Listener{Port: 80, Addrs: []string{"fe80::1"}}, "http://[fe80::1]:80"},
+		{Listener{Port: 53, Addrs: []string{"10.255.255.254", "127.0.0.53"}}, "http://127.0.0.53:53"},
+	} {
+		if got := c.l.URL(); got != c.want {
+			t.Errorf("URL(%v) = %q, want %q", c.l.Addrs, got, c.want)
+		}
+	}
+}
